@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from focuscodec.roi_map import (TemporalSmoother, delta_qp, dilate, grid_shape, mask_to_grid,
-                                read_roi_file, write_roi_file)
+                                read_roi_file, roi_maps, write_roi_file)
 
 
 def test_grid_shape_720p():
@@ -43,3 +43,13 @@ def test_roi_file_round_trip(tmp_path):
     back = read_roi_file(p)
     assert len(back) == 2 and all(np.array_equal(a, b) for a, b in zip(frames, back))
     assert p.stat().st_size == 2 * (8 + 12)
+
+
+def test_roi_maps_person_block_dilated():
+    masks = np.zeros((3, 256, 256), bool)
+    masks[:, 64:128, 64:128] = True          # one full CTU at grid (1, 1) in every frame
+    maps = roi_maps(masks, d=4)
+    assert len(maps) == 3 and maps[0].shape == (4, 4) and maps[0].dtype == np.int8
+    expected = np.full((4, 4), 4, np.int8)
+    expected[0:3, 0:3] = -4                   # the block plus its one-block dilation ring
+    assert all(np.array_equal(m, expected) for m in maps)
