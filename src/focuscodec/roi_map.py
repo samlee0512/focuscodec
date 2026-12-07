@@ -71,6 +71,12 @@ def delta_qp(roi: np.ndarray, d: int) -> np.ndarray:
     return np.where(roi, -d, d).astype(np.int8)
 
 
+def roi_maps(masks, d: int, dilation: int = 1, smoother: TemporalSmoother | None = None) -> list[np.ndarray]:
+    """Per-frame ΔQP maps from (N, H, W) person masks: CTU coverage → smoothing → dilation → ±d."""
+    smoother = smoother or TemporalSmoother()
+    return [delta_qp(dilate(smoother(mask_to_grid(m)), dilation), d) for m in masks]
+
+
 def write_roi_file(path: str | Path, frames: list[np.ndarray]) -> None:
     with open(path, "wb") as f:
         for m in frames:
