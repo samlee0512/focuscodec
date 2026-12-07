@@ -11,6 +11,34 @@ def frame_size(width: int, height: int) -> int:
     return width * height * 3 // 2
 
 
+def y4m_info(path: str | Path) -> tuple[int, int, float]:
+    """(width, height, fps) from a .y4m header line."""
+    with open(path, "rb") as f:
+        tags = {t[:1]: t[1:] for t in f.readline().split()[1:]}
+    num, den = tags[b"F"].split(b":")
+    return int(tags[b"W"]), int(tags[b"H"]), int(num) / int(den)
+
+
+def y4m_to_yuv(src: str | Path, out: str | Path, frames: int | None = None) -> None:
+    """Convert a .y4m clip (optionally only its first `frames` frames) to raw yuv420p."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src)]
+    if frames:
+        cmd += ["-frames:v", str(frames)]
+    subprocess.run(cmd + ["-f", "rawvideo", "-pix_fmt", "yuv420p", str(out)], check=True)
+
+
+def read_rgb(path: str | Path, width: int, height: int) -> np.ndarray:
+    """All frames of a raw yuv420p file as (N, H, W, 3) uint8 RGB.
+
+    shortcut: holds every frame in memory (~2.8 MB per 720p frame); stream in chunks for full-length clips.
+    """
+    rgb = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                          "-s", f"{width}x{height}", "-i", str(path),
+                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         check=True, capture_output=True).stdout
+    return np.frombuffer(rgb, np.uint8).reshape(-1, height, width, 3)
+
+
 def read_luma(path: str | Path, width: int, height: int) -> np.ndarray:
     """All Y planes of a yuv420p file as (N, H, W) uint8."""
     raw = np.fromfile(path, dtype=np.uint8)
