@@ -8,15 +8,28 @@ import numpy as np
 
 
 def frame_size(width: int, height: int) -> int:
-    return width * height * 3 // 2
+    """Bytes in one yuv420p frame."""
+    luma_bytes = width * height       # Y: one byte per pixel
+    chroma_bytes = luma_bytes // 2    # U and V: a quarter of Y each
+    return luma_bytes + chroma_bytes
 
 
 def y4m_info(path: str | Path) -> tuple[int, int, float]:
     """(width, height, fps) from a .y4m header line."""
     with open(path, "rb") as f:
-        tags = {t[:1]: t[1:] for t in f.readline().split()[1:]}
-    num, den = tags[b"F"].split(b":")
-    return int(tags[b"W"]), int(tags[b"H"]), int(num) / int(den)
+        header = f.readline()  # e.g. b"YUV4MPEG2 W1280 H720 F60:1 Ip ..."
+
+    tags = {}
+    for field in header.split()[1:]:  # [1:] skips the "YUV4MPEG2" signature
+        letter = field[:1]            # b"W"
+        value = field[1:]             # b"1280"
+        tags[letter] = value
+
+    width = int(tags[b"W"])
+    height = int(tags[b"H"])
+    num, den = tags[b"F"].split(b":")  # frame rate as a fraction, e.g. 30000:1001
+    fps = int(num) / int(den)
+    return width, height, fps
 
 
 def y4m_to_yuv(src: str | Path, out: str | Path, frames: int | None = None) -> None:
@@ -24,7 +37,8 @@ def y4m_to_yuv(src: str | Path, out: str | Path, frames: int | None = None) -> N
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src)]
     if frames:
         cmd += ["-frames:v", str(frames)]
-    subprocess.run(cmd + ["-f", "rawvideo", "-pix_fmt", "yuv420p", str(out)], check=True)
+    cmd += ["-f", "rawvideo", "-pix_fmt", "yuv420p", str(out)]
+    subprocess.run(cmd, check=True)
 
 
 def read_rgb(path: str | Path, width: int, height: int) -> np.ndarray:
@@ -32,35 +46,49 @@ def read_rgb(path: str | Path, width: int, height: int) -> np.ndarray:
 
     shortcut: holds every frame in memory (~2.8 MB per 720p frame); stream in chunks for full-length clips.
     """
-    rgb = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-                          "-s", f"{width}x{height}", "-i", str(path),
-                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                         check=True, capture_output=True).stdout
-    return np.frombuffer(rgb, np.uint8).reshape(-1, height, width, 3)
+    cmd = [
+        "ffmpeg", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-i", str(path),  # input
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",  # output: RGB bytes to stdout
+    ]
+    result = subprocess.run(cmd, check=True, capture_output=True)
+    pixels = np.frombuffer(result.stdout, dtype=np.uint8)
+    return pixels.reshape(-1, height, width, 3)  # -1: numpy works out the number of frames
 
 
 def read_luma(path: str | Path, width: int, height: int) -> np.ndarray:
     """All Y planes of a yuv420p file as (N, H, W) uint8."""
     raw = np.fromfile(path, dtype=np.uint8)
-    n = raw.size // frame_size(width, height)
-    frames = raw[: n * frame_size(width, height)].reshape(n, -1)
-    return frames[:, : width * height].reshape(n, height, width)
+    bytes_per_frame = frame_size(width, height)
+    n = raw.size // bytes_per_frame
+    frames = raw[: n * bytes_per_frame].reshape(n, bytes_per_frame)  # one row per frame
+    luma = frames[:, : width * height]  # Y comes first in each frame; drop U and V
+    return luma.reshape(n, height, width)
 
 
 def write_yuv(path: str | Path, luma: np.ndarray) -> None:
     """Write (N, H, W) luma frames as yuv420p with neutral (128) chroma."""
     n, h, w = luma.shape
-    chroma = np.full((n, h * w // 2), 128, dtype=np.uint8)
-    np.concatenate([luma.reshape(n, -1).astype(np.uint8), chroma], axis=1).tofile(path)
+    y_planes = luma.reshape(n, h * w).astype(np.uint8)
+    chroma = np.full((n, h * w // 2), 128, dtype=np.uint8)  # U and V, flat grey
+    frames = np.concatenate([y_planes, chroma], axis=1)    # each row: Y, then U and V
+    frames.tofile(path)
 
 
 def kvazaar_encode(src: Path, out: Path, width: int, height: int, qp: int, fps: int = 30,
                    roi: Path | None = None, preset: str = "medium", frames: int | None = None) -> int:
     """Encode raw yuv420p with constant QP; returns the bitstream size in bytes."""
-    cmd = ["kvazaar", "-i", str(src), "--input-res", f"{width}x{height}", "--input-fps", str(fps),
-           "--qp", str(qp), "--preset", preset, "-o", str(out),
-           # low-delay GOP: Kvazaar reads --roi maps in coding order, so frames must not be reordered
-           "--gop", "lp-g4d3t1"]
+    cmd = [
+        "kvazaar",
+        "-i", str(src),
+        "--input-res", f"{width}x{height}",
+        "--input-fps", str(fps),
+        "--qp", str(qp),
+        "--preset", preset,
+        # low-delay GOP: Kvazaar reads --roi maps in coding order, so frames must not be reordered
+        "--gop", "lp-g4d3t1",
+        "-o", str(out),
+    ]
     if frames:
         cmd += ["-n", str(frames)]
     if roi:
@@ -70,5 +98,9 @@ def kvazaar_encode(src: Path, out: Path, width: int, height: int, qp: int, fps: 
 
 
 def decode_to_yuv(bitstream: Path, out: Path) -> None:
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(bitstream),
-                    "-f", "rawvideo", "-pix_fmt", "yuv420p", str(out)], check=True)
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(bitstream),
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", str(out),
+    ]
+    subprocess.run(cmd, check=True)

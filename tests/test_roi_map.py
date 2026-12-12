@@ -41,15 +41,19 @@ def test_roi_file_round_trip(tmp_path):
     p = tmp_path / "roi.bin"
     write_roi_file(p, frames)
     back = read_roi_file(p)
-    assert len(back) == 2 and all(np.array_equal(a, b) for a, b in zip(frames, back))
-    assert p.stat().st_size == 2 * (8 + 12)
+    assert len(back) == 2
+    for written, read in zip(frames, back):
+        assert np.array_equal(written, read)
+    assert p.stat().st_size == 2 * (8 + 12)  # 2 frames x (8-byte header + 3*4 values)
 
 
 def test_roi_maps_person_block_dilated():
     masks = np.zeros((3, 256, 256), bool)
     masks[:, 64:128, 64:128] = True          # one full CTU at grid (1, 1) in every frame
     maps = roi_maps(masks, d=4)
-    assert len(maps) == 3 and maps[0].shape == (4, 4) and maps[0].dtype == np.int8
+    assert len(maps) == 3
     expected = np.full((4, 4), 4, np.int8)
     expected[0:3, 0:3] = -4                   # the block plus its one-block dilation ring
-    assert all(np.array_equal(m, expected) for m in maps)
+    for qp_map in maps:
+        assert qp_map.dtype == np.int8
+        assert np.array_equal(qp_map, expected)
