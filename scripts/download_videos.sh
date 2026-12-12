@@ -16,6 +16,14 @@ CLIPS=(
 )
 
 for c in "${CLIPS[@]}"; do
-  if [ -f "$OUT/$c" ]; then echo "have   $c"; continue; fi
-  if curl -fsSL -o "$OUT/$c" "$BASE/$c"; then echo "got    $c"; else rm -f "$OUT/$c"; echo "MISSING $c"; fi
+  if [ -f "$OUT/$c" ]; then
+    echo "have   $c"
+    continue
+  fi
+  if curl -fsSL -o "$OUT/$c" "$BASE/$c"; then
+    echo "got    $c"
+  else
+    rm -f "$OUT/$c"  # drop a partial download
+    echo "MISSING $c"
+  fi
 done

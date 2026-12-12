@@ -19,7 +19,9 @@ def mse(ref: np.ndarray, dist: np.ndarray, mask: np.ndarray | None = None) -> fl
 
 def psnr(ref: np.ndarray, dist: np.ndarray, mask: np.ndarray | None = None, peak: float = 255.0) -> float:
     """PSNR in dB. Identical inputs give inf; an empty mask gives nan."""
-    e = mse(ref, dist, mask)
-    if math.isnan(e):
-        return e
-    return math.inf if e == 0 else 10 * math.log10(peak * peak / e)
+    error = mse(ref, dist, mask)
+    if math.isnan(error):
+        return error
+    if error == 0:
+        return math.inf
+    return 10 * math.log10(peak * peak / error)
