@@ -31,6 +31,11 @@ AI-guided region-of-interest (ROI) video coding for low-bandwidth video calls. P
 - `make smoke`: Kvazaar per-frame ROI check
 - `make videos`: fetch Xiph clips into `data/`
 
+## Code style
+- Readability over brevity: one step per line, with named intermediate variables.
+- Prefer plain `for` loops over nested comprehensions, chained calls and lambdas.
+- Comment the why, or a shape or unit, where the code can't show it.
+
 ## Git workflow
 - **One logical change per commit**, with tests passing.
 - **Branches:** `main` only receives merges. Work on `feat/<topic>`, `fix/<topic>`, `chore/<topic>`, `docs/<topic>`, `test/<topic>`, `ci/<topic>` or `infra/<topic>`, and merge through a pull request.
