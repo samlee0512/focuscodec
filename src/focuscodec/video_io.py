@@ -1,6 +1,7 @@
 """Raw YUV 4:2:0 (8-bit) file I/O and FFmpeg/Kvazaar wrappers."""
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -95,6 +96,26 @@ def kvazaar_encode(src: Path, out: Path, width: int, height: int, qp: int, fps: 
         cmd += ["--roi", str(roi)]
     subprocess.run(cmd, check=True, capture_output=True)
     return out.stat().st_size
+
+
+def vmaf(ref: str | Path, dist: str | Path, width: int, height: int) -> float:
+    """Pooled VMAF (FFmpeg libvmaf, default model) of a decoded yuv420p clip against its source."""
+    # Raw yuv has no header, so FFmpeg must be told the format and size of each input.
+    raw_input = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}"]
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostats",
+        *raw_input, "-i", str(dist),  # input 0: the decoded clip (libvmaf wants the distorted one first)
+        *raw_input, "-i", str(ref),   # input 1: the source clip
+        "-lavfi", "[0:v][1:v]libvmaf=n_threads=8",
+        "-f", "null", "-",            # no output file; we only need the score
+    ]
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    log = result.stderr  # FFmpeg prints the score to stderr, e.g. "VMAF score: 79.76"
+
+    match = re.search(r"VMAF score: ([\d.]+)", log)
+    if match is None:
+        raise RuntimeError("no VMAF score in the FFmpeg output (is FFmpeg built with libvmaf?)")
+    return float(match.group(1))
 
 
 def decode_to_yuv(bitstream: Path, out: Path) -> None:
