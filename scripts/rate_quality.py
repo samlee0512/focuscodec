@@ -1,15 +1,23 @@
-"""ROI vs baseline rate–quality comparison on one clip.
+"""ROI vs baseline rate–quality sweep.
 
-DeepLab person masks -> per-frame ΔQP maps (-d on people, +d elsewhere) -> Kvazaar at
-QP 27/32/37/42 with and without --roi -> Y-PSNR on the full frame, the people and the
-background (same DeepLab masks for both encodes). Writes results/rate_quality_<clip>_d<d>.csv and .png.
+Per clip: DeepLab person masks -> no-ROI baseline at QP 27/32/37/42 -> for every
+(d, dilation, on) setting, per-frame ΔQP maps (-d on people, +d elsewhere) and the same
+encodes with --roi. Each decode is scored with Y-PSNR on the full frame, the people and
+the background (same DeepLab masks for every encode) and full-frame VMAF.
+`on` is the CTU coverage a block needs to enter the ROI (it leaves below 0.6 * on).
 
-Usage: python scripts/rate_quality.py [--clip data/videos/FourPeople_1280x720_60.y4m] [--frames 120] [--d 4]
+Writes results/rate_quality_<clip>.csv (one row per encode) and results/bdrate_<clip>.csv
+(one row per setting, BD-rate of the ROI encode vs the baseline); a rerun of a clip
+replaces both. With a single setting it also plots results/rate_quality_<clip>.png.
+
+Usage: python scripts/rate_quality.py [--clips data/videos/FourPeople_1280x720_60.y4m ...]
+           [--frames 120] [--d 2 4 6 8] [--dilation 0 1] [--on 0.2 0.5]
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 from pathlib import Path
 
 import matplotlib
@@ -19,102 +27,231 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 from focuscodec.bdrate import bd_rate
 from focuscodec.metrics import psnr
-from focuscodec.roi_map import roi_maps, write_roi_file
+from focuscodec.roi_map import TemporalSmoother, roi_maps, write_roi_file
 from focuscodec.segment import person_masks
-from focuscodec.video_io import decode_to_yuv, kvazaar_encode, read_luma, read_rgb, y4m_info, y4m_to_yuv
+from focuscodec.video_io import (decode_to_yuv, kvazaar_encode, read_luma, read_rgb, vmaf, y4m_info,
+                                 y4m_to_yuv)
 
 QPS = [27, 32, 37, 42]
+
+# Regions scored with Y-PSNR, and all metrics (regions + VMAF), with their display names.
 REGIONS = {"full": "Full frame", "roi": "People (ROI)", "bg": "Background"}
-MODES = {"baseline": ("No ROI", "#2a78d6", "o"), "roi": ("ROI", "#eb6834", "s")}  # label, colour, marker
-INK, MUTED, SURFACE = "#0b0b0b", "#52514e", "#fcfcfb"
+METRICS = {"full": "Full frame", "roi": "People (ROI)", "bg": "Background", "vmaf": "VMAF"}
+
+# Plot style per mode: label, colour, marker.
+MODES = {
+    "baseline": ("No ROI", "#2a78d6", "o"),
+    "roi": ("ROI", "#eb6834", "s"),
+}
+INK = "#0b0b0b"
+MUTED = "#52514e"
+SURFACE = "#fcfcfb"
 
 
 def mean_psnr(ref, dec, masks=None) -> float:
-    """Mean of per-frame Y-PSNR; frames with an empty region are skipped."""
-    masks = [None] * len(ref) if masks is None else masks
-    return float(np.nanmean([psnr(r, d, m) for r, d, m in zip(ref, dec, masks)]))
+    """Mean of per-frame Y-PSNR; frames with an empty region (nan) are skipped."""
+    values = []
+    for i in range(len(ref)):
+        if masks is None:
+            mask = None
+        else:
+            mask = masks[i]
+        values.append(psnr(ref[i], dec[i], mask))
+    return float(np.nanmean(values))
 
 
-def bd(rows, key) -> float:
-    """BD-rate (%) of the ROI encode vs the baseline on one region; nan if the curves don't overlap."""
-    a, t = ([(r["kbps"], r[key]) for r in rows if r["mode"] == m] for m in ("baseline", "roi"))
+def curve(rows, key):
+    """Bitrates and one metric from a list of result rows, as two lists."""
+    rates = []
+    values = []
+    for row in rows:
+        rates.append(row["kbps"])
+        values.append(row[key])
+    return rates, values
+
+
+def bd(base, test, key) -> float:
+    """BD-rate (%) of `test` vs `base` rows on one metric; nan if the curves don't overlap."""
+    base_rates, base_values = curve(base, key)
+    test_rates, test_values = curve(test, key)
     try:
-        return bd_rate(*zip(*a), *zip(*t))
+        return bd_rate(base_rates, base_values, test_rates, test_values)
     except ValueError:
         return float("nan")
 
 
+def bitrate_of(row) -> float:
+    return row["kbps"]
+
+
+def plain_number(value, _position) -> str:
+    """Tick label without scientific notation: 500, 1000, 2000."""
+    return f"{value:g}"
+
+
 def plot(rows, bds, title, path) -> None:
-    matplotlib.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": MUTED,
-                                "xtick.color": MUTED, "ytick.color": MUTED, "axes.edgecolor": MUTED})
+    """One rate–quality panel per region: baseline and ROI curves, BD-rate in the title."""
+    matplotlib.rcParams.update({
+        "font.size": 10,
+        "text.color": INK,
+        "axes.labelcolor": MUTED,
+        "xtick.color": MUTED,
+        "ytick.color": MUTED,
+        "axes.edgecolor": MUTED,
+    })
     fig = Figure(figsize=(13, 4.2), facecolor=SURFACE, layout="constrained")
     axes = fig.subplots(1, 3)
-    for ax, (key, name) in zip(axes, REGIONS.items()):
+
+    for ax, key in zip(axes, REGIONS):
         ax.set_facecolor(SURFACE)
-        for mode, (label, colour, marker) in MODES.items():
-            x, y = zip(*sorted((r["kbps"], r[key]) for r in rows if r["mode"] == mode))
+
+        for mode in MODES:
+            label, colour, marker = MODES[mode]
+            mode_rows = []
+            for row in rows:
+                if row["mode"] == mode:
+                    mode_rows.append(row)
+            mode_rows.sort(key=bitrate_of)  # draw the line from low to high bitrate
+            x, y = curve(mode_rows, key)
             ax.plot(x, y, color=colour, marker=marker, lw=2, ms=7, label=label)
+
         ax.set_xscale("log")
         ax.xaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.xaxis.set_major_formatter(FuncFormatter(plain_number))
         ax.xaxis.set_minor_formatter(NullFormatter())
-        ax.set_title(f"{name}  ·  BD-rate {bds[key]:+.1f}%", loc="left", fontsize=11)
+        ax.set_title(f"{REGIONS[key]}  ·  BD-rate {bds[key]:+.1f}%", loc="left", fontsize=11)
         ax.set_xlabel("Bitrate (kbps, log scale)")
         ax.grid(color=MUTED, alpha=0.15, lw=0.6)
         ax.spines[["top", "right"]].set_visible(False)
+
     axes[0].set_ylabel("Y-PSNR (dB)")
     axes[0].legend(frameon=False, loc="lower right")
     fig.suptitle(title, x=0.01, ha="left", fontsize=12)
     fig.savefig(path, dpi=150, facecolor=SURFACE)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--clip", default="data/videos/FourPeople_1280x720_60.y4m")
-    ap.add_argument("--frames", type=int, default=120)
-    ap.add_argument("--d", type=int, default=4)
-    a = ap.parse_args()
-
-    clip = Path(a.clip)
-    name = clip.stem.split("_")[0]
-    w, h, fps = y4m_info(clip)
-    work = Path("data/work") / clip.stem
-    work.mkdir(parents=True, exist_ok=True)
-    src, roi_file = work / "src.yuv", work / f"roi_d{a.d}.bin"
-
-    y4m_to_yuv(clip, src, a.frames)
-    ref = read_luma(src, w, h)
-    masks = person_masks(read_rgb(src, w, h))
-    maps = roi_maps(masks, a.d)
-    write_roi_file(roi_file, maps)
-    person_px, roi_ctus = float(masks.mean()), float(np.mean([(m < 0).mean() for m in maps]))
-    print(f"{name}: {len(ref)} frames {w}x{h}@{fps:g}, people {person_px:.0%} of pixels, ROI {roi_ctus:.0%} of CTUs")
-
-    rows = []
-    for qp in QPS:
-        for mode, roi in (("baseline", None), ("roi", roi_file)):
-            hevc, dec = work / f"{mode}_qp{qp}.hevc", work / f"{mode}_qp{qp}.yuv"
-            size = kvazaar_encode(src, hevc, w, h, qp, fps=round(fps), roi=roi, frames=a.frames)
-            decode_to_yuv(hevc, dec)
-            out = read_luma(dec, w, h)
-            rows.append({"clip": name, "frames": len(ref), "d": a.d, "person_px": round(person_px, 4),
-                         "roi_ctus": round(roi_ctus, 4), "mode": mode, "qp": qp,
-                         "kbps": size * 8 * fps / len(ref) / 1000, "full": mean_psnr(ref, out),
-                         "roi": mean_psnr(ref, out, masks), "bg": mean_psnr(ref, out, ~masks)})
-            r = rows[-1]
-            print(f"  {mode:8s} QP {qp}: {r['kbps']:8.1f} kbps  full {r['full']:.2f}  "
-                  f"people {r['roi']:.2f}  background {r['bg']:.2f} dB")
-
-    bds = {k: bd(rows, k) for k in REGIONS}
-    print("  BD-rate (ROI vs no ROI):", "  ".join(f"{REGIONS[k]} {v:+.1f}%" for k, v in bds.items()))
-    out = Path("results") / f"rate_quality_{name}_d{a.d}"
-    with open(out.with_suffix(".csv"), "w", newline="") as f:
+def write_csv(path, rows) -> None:
+    with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    plot(rows, bds, f"{name} (720p, {len(ref)} frames): ROI coding with ΔQP ±{a.d} vs no ROI, "
-                    f"Kvazaar QP {QPS[0]}–{QPS[-1]}", out.with_suffix(".png"))
-    print(f"  wrote {out}.csv and {out}.png")
+
+
+def roi_share(maps) -> float:
+    """Average share of CTUs inside the ROI (negative ΔQP), over all frames."""
+    shares = []
+    for qp_map in maps:
+        in_roi = qp_map < 0
+        shares.append(in_roi.mean())
+    return round(float(np.mean(shares)), 4)
+
+
+def run_clip(clip: Path, frames: int, settings) -> None:
+    name = clip.stem.split("_")[0]  # "FourPeople_1280x720_60" -> "FourPeople"
+    w, h, fps = y4m_info(clip)
+    work = Path("data/work") / clip.stem
+    work.mkdir(parents=True, exist_ok=True)
+
+    # Step 1: source frames and person masks (computed once per clip).
+    src = work / "src.yuv"
+    y4m_to_yuv(clip, src, frames)
+    ref = read_luma(src, w, h)
+    masks = person_masks(read_rgb(src, w, h))
+    print(f"{name}: {len(ref)} frames {w}x{h}@{fps:g}, people {masks.mean():.0%} of pixels", flush=True)
+
+    def encode(tag, qp, roi=None) -> dict:
+        """Encode at one QP, decode, and score the decode against the source."""
+        hevc = work / f"{tag}_qp{qp}.hevc"
+        dec = work / f"{tag}_qp{qp}.yuv"
+        size = kvazaar_encode(src, hevc, w, h, qp, fps=round(fps), roi=roi, frames=frames)
+        decode_to_yuv(hevc, dec)
+        out = read_luma(dec, w, h)
+
+        bits = size * 8
+        kbps = bits * fps / len(ref) / 1000  # bits per frame x frames per second
+        scores = {
+            "qp": qp,
+            "kbps": kbps,
+            "full": mean_psnr(ref, out),
+            "roi": mean_psnr(ref, out, masks),
+            "bg": mean_psnr(ref, out, ~masks),
+            "vmaf": vmaf(src, dec, w, h),
+        }
+        dec.unlink()  # 160+ MB per 720p decode; the .hevc stays
+
+        print(f"  {tag:22s} QP {qp}: {scores['kbps']:7.1f} kbps  full {scores['full']:.2f}  "
+              f"people {scores['roi']:.2f}  background {scores['bg']:.2f} dB  VMAF {scores['vmaf']:.2f}",
+              flush=True)
+        return scores
+
+    # Columns shared by every row of this clip.
+    common = {"clip": name, "frames": len(ref), "person_px": round(float(masks.mean()), 4)}
+
+    # Step 2: the no-ROI baseline, encoded once.
+    base = []
+    for qp in QPS:
+        row = dict(common)
+        row.update({"mode": "baseline", "d": 0, "dilation": "", "on": "", "roi_ctus": 0.0})
+        row.update(encode("baseline", qp))
+        base.append(row)
+
+    # Step 3: one ROI encode per setting, compared with the baseline.
+    rows = list(base)
+    bd_rows = []
+    for d, dilation, on in settings:
+        tag = f"roi_d{d}_dil{dilation}_on{on:g}"
+        smoother = TemporalSmoother(on=on, off=0.6 * on)
+        maps = roi_maps(masks, d, dilation, smoother)
+        roi_file = work / f"{tag}.bin"
+        write_roi_file(roi_file, maps)
+        setting = {"d": d, "dilation": dilation, "on": on, "roi_ctus": roi_share(maps)}
+
+        test = []
+        for qp in QPS:
+            row = dict(common)
+            row["mode"] = "roi"
+            row.update(setting)
+            row.update(encode(tag, qp, roi_file))
+            test.append(row)
+        rows.extend(test)
+
+        bds = {}
+        for key in METRICS:
+            bds[key] = bd(base, test, key)
+
+        bd_row = {"clip": name}
+        bd_row.update(setting)
+        for key in METRICS:
+            bd_row[f"bd_{key}"] = round(bds[key], 2)
+        bd_rows.append(bd_row)
+
+        summary = []
+        for key in METRICS:
+            summary.append(f"{METRICS[key]} {bds[key]:+.1f}%")
+        print(f"  {tag} (ROI {setting['roi_ctus']:.0%} of CTUs) BD-rate:", "  ".join(summary), flush=True)
+
+    # Step 4: save the results.
+    write_csv(Path("results") / f"rate_quality_{name}.csv", rows)
+    write_csv(Path("results") / f"bdrate_{name}.csv", bd_rows)
+    if len(settings) == 1:
+        d, dilation, on = settings[0]
+        title = (f"{name} ({w}x{h}, {len(ref)} frames): ΔQP ±{d}, dilation {dilation}, coverage ≥ {on:g} "
+                 f"vs no ROI, Kvazaar QP {QPS[0]}–{QPS[-1]}")
+        plot(rows, bds, title, Path("results") / f"rate_quality_{name}.png")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--clips", nargs="+", type=Path, default=[Path("data/videos/FourPeople_1280x720_60.y4m")])
+    ap.add_argument("--frames", type=int, default=120)
+    ap.add_argument("--d", nargs="+", type=int, default=[4])
+    ap.add_argument("--dilation", nargs="+", type=int, default=[0])
+    ap.add_argument("--on", nargs="+", type=float, default=[0.1])  # best people BD-rate in the 6-clip grid
+    args = ap.parse_args()
+
+    settings = list(itertools.product(args.d, args.dilation, args.on))  # every combination
+    for clip in args.clips:
+        run_clip(clip, args.frames, settings)
 
 
 if __name__ == "__main__":
