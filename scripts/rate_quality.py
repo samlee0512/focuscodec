@@ -10,8 +10,13 @@ Writes results/rate_quality_<clip>.csv (one row per encode) and results/bdrate_<
 (one row per setting, BD-rate of the ROI encode vs the baseline); a rerun of a clip
 replaces both. With a single setting it also plots results/rate_quality_<clip>.png.
 
+--seg unet builds the ROI maps from our U-Net masks instead (files get a _unet suffix).
+People and background PSNR are still scored on the DeepLab masks, so the only thing that
+changes between the two runs is the ROI map.
+
 Usage: python scripts/rate_quality.py [--clips data/videos/FourPeople_1280x720_60.y4m ...]
            [--frames 120] [--d 2 4 6 8] [--dilation 0 1] [--on 0.2 0.5]
+           [--seg unet --weights data/weights/unet.pt]
 """
 from __future__ import annotations
 
@@ -28,7 +33,7 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 from focuscodec.bdrate import bd_rate
 from focuscodec.metrics import psnr
 from focuscodec.roi_map import TemporalSmoother, roi_maps, write_roi_file
-from focuscodec.segment import person_masks
+from focuscodec.segment import Segmenter
 from focuscodec.video_io import (decode_to_yuv, kvazaar_encode, read_luma, read_rgb, vmaf, y4m_info,
                                  y4m_to_yuv)
 
@@ -146,7 +151,7 @@ def roi_share(maps) -> float:
     return round(float(np.mean(shares)), 4)
 
 
-def run_clip(clip: Path, frames: int, settings) -> None:
+def run_clip(clip: Path, frames: int, settings, deeplab: Segmenter, roi_segmenter: Segmenter) -> None:
     name = clip.stem.split("_")[0]  # "FourPeople_1280x720_60" -> "FourPeople"
     w, h, fps = y4m_info(clip)
     work = Path("data/work") / clip.stem
@@ -156,8 +161,22 @@ def run_clip(clip: Path, frames: int, settings) -> None:
     src = work / "src.yuv"
     y4m_to_yuv(clip, src, frames)
     ref = read_luma(src, w, h)
-    masks = person_masks(read_rgb(src, w, h))
+    rgb = read_rgb(src, w, h)
+    masks = deeplab(rgb)  # reference masks: score people and background for every encode
     print(f"{name}: {len(ref)} frames {w}x{h}@{fps:g}, people {masks.mean():.0%} of pixels", flush=True)
+
+    # Masks that decide the ROI map: the same DeepLab masks, or the U-Net's.
+    if roi_segmenter is deeplab:
+        roi_masks = masks
+        suffix = ""
+    else:
+        roi_masks = roi_segmenter(rgb)
+        suffix = f"_{roi_segmenter.name}"
+        overlap = (roi_masks & masks).sum()
+        union = (roi_masks | masks).sum()
+        print(f"  {roi_segmenter.name} masks: people {roi_masks.mean():.0%} of pixels, "
+              f"IoU with DeepLab {overlap / union:.3f}", flush=True)
+    del rgb  # 330 MB at 720p; not needed after segmentation
 
     def encode(tag, qp, roi=None) -> dict:
         """Encode at one QP, decode, and score the decode against the source."""
@@ -201,7 +220,7 @@ def run_clip(clip: Path, frames: int, settings) -> None:
     for d, dilation, on in settings:
         tag = f"roi_d{d}_dil{dilation}_on{on:g}"
         smoother = TemporalSmoother(on=on, off=0.6 * on)
-        maps = roi_maps(masks, d, dilation, smoother)
+        maps = roi_maps(roi_masks, d, dilation, smoother)
         roi_file = work / f"{tag}.bin"
         write_roi_file(roi_file, maps)
         setting = {"d": d, "dilation": dilation, "on": on, "roi_ctus": roi_share(maps)}
@@ -231,13 +250,13 @@ def run_clip(clip: Path, frames: int, settings) -> None:
         print(f"  {tag} (ROI {setting['roi_ctus']:.0%} of CTUs) BD-rate:", "  ".join(summary), flush=True)
 
     # Step 4: save the results.
-    write_csv(Path("results") / f"rate_quality_{name}.csv", rows)
-    write_csv(Path("results") / f"bdrate_{name}.csv", bd_rows)
+    write_csv(Path("results") / f"rate_quality_{name}{suffix}.csv", rows)
+    write_csv(Path("results") / f"bdrate_{name}{suffix}.csv", bd_rows)
     if len(settings) == 1:
         d, dilation, on = settings[0]
         title = (f"{name} ({w}x{h}, {len(ref)} frames): ΔQP ±{d}, dilation {dilation}, coverage ≥ {on:g} "
-                 f"vs no ROI, Kvazaar QP {QPS[0]}–{QPS[-1]}")
-        plot(rows, bds, title, Path("results") / f"rate_quality_{name}.png")
+                 f"vs no ROI, Kvazaar QP {QPS[0]}–{QPS[-1]}, ROI from {roi_segmenter.name}")
+        plot(rows, bds, title, Path("results") / f"rate_quality_{name}{suffix}.png")
 
 
 def main() -> None:
@@ -247,11 +266,20 @@ def main() -> None:
     ap.add_argument("--d", nargs="+", type=int, default=[4])
     ap.add_argument("--dilation", nargs="+", type=int, default=[0])
     ap.add_argument("--on", nargs="+", type=float, default=[0.1])  # best people BD-rate in the 6-clip grid
+    ap.add_argument("--seg", choices=["deeplab", "unet"], default="deeplab", help="masks for the ROI map")
+    ap.add_argument("--weights", type=Path, default=Path("data/weights/unet.pt"), help="U-Net weights")
     args = ap.parse_args()
 
     settings = list(itertools.product(args.d, args.dilation, args.on))  # every combination
+    # Load the models once for all clips.
+    deeplab = Segmenter("deeplab")
+    if args.seg == "unet":
+        roi_segmenter = Segmenter("unet", weights=args.weights)
+    else:
+        roi_segmenter = deeplab
+
     for clip in args.clips:
-        run_clip(clip, args.frames, settings)
+        run_clip(clip, args.frames, settings, deeplab, roi_segmenter)
 
 
 if __name__ == "__main__":
