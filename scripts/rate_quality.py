@@ -13,10 +13,12 @@ replaces both. With a single setting it also plots results/rate_quality_<clip>.p
 --seg unet builds the ROI maps from our U-Net masks instead (files get a _unet suffix).
 People and background PSNR are still scored on the DeepLab masks, so the only thing that
 changes between the two runs is the ROI map.
+--eval-seg unet scores people and background on the U-Net masks instead (suffix _evalunet).
+It shows how much a result depends on whose masks define "people".
 
 Usage: python scripts/rate_quality.py [--clips data/videos/FourPeople_1280x720_60.y4m ...]
            [--frames 120] [--d 2 4 6 8] [--dilation 0 1] [--on 0.2 0.5]
-           [--seg unet --weights data/weights/unet.pt]
+           [--seg unet] [--eval-seg unet] [--weights data/weights/unet.pt]
 """
 from __future__ import annotations
 
@@ -151,7 +153,7 @@ def roi_share(maps) -> float:
     return round(float(np.mean(shares)), 4)
 
 
-def run_clip(clip: Path, frames: int, settings, deeplab: Segmenter, roi_segmenter: Segmenter) -> None:
+def run_clip(clip: Path, frames: int, settings, eval_segmenter: Segmenter, roi_segmenter: Segmenter) -> None:
     name = clip.stem.split("_")[0]  # "FourPeople_1280x720_60" -> "FourPeople"
     w, h, fps = y4m_info(clip)
     work = Path("data/work") / clip.stem
@@ -162,20 +164,26 @@ def run_clip(clip: Path, frames: int, settings, deeplab: Segmenter, roi_segmente
     y4m_to_yuv(clip, src, frames)
     ref = read_luma(src, w, h)
     rgb = read_rgb(src, w, h)
-    masks = deeplab(rgb)  # reference masks: score people and background for every encode
-    print(f"{name}: {len(ref)} frames {w}x{h}@{fps:g}, people {masks.mean():.0%} of pixels", flush=True)
+    masks = eval_segmenter(rgb)  # scoring masks: people and background for every encode
+    print(f"{name}: {len(ref)} frames {w}x{h}@{fps:g}, people {masks.mean():.0%} of pixels "
+          f"({eval_segmenter.name})", flush=True)
 
-    # Masks that decide the ROI map: the same DeepLab masks, or the U-Net's.
-    if roi_segmenter is deeplab:
+    # Masks that decide the ROI map: the same scoring masks, or another model's.
+    if roi_segmenter is eval_segmenter:
         roi_masks = masks
-        suffix = ""
     else:
         roi_masks = roi_segmenter(rgb)
-        suffix = f"_{roi_segmenter.name}"
         overlap = (roi_masks & masks).sum()
         union = (roi_masks | masks).sum()
-        print(f"  {roi_segmenter.name} masks: people {roi_masks.mean():.0%} of pixels, "
-              f"IoU with DeepLab {overlap / union:.3f}", flush=True)
+        print(f"  ROI from {roi_segmenter.name}: people {roi_masks.mean():.0%} of pixels, "
+              f"IoU with the scoring masks {overlap / union:.3f}", flush=True)
+
+    # Output names: no suffix for the default (DeepLab for both).
+    suffix = ""
+    if roi_segmenter.name != "deeplab":
+        suffix += f"_{roi_segmenter.name}"
+    if eval_segmenter.name != "deeplab":
+        suffix += f"_eval{eval_segmenter.name}"
     del rgb  # 330 MB at 720p; not needed after segmentation
 
     def encode(tag, qp, roi=None) -> dict:
@@ -267,19 +275,24 @@ def main() -> None:
     ap.add_argument("--dilation", nargs="+", type=int, default=[0])
     ap.add_argument("--on", nargs="+", type=float, default=[0.1])  # best people BD-rate in the 6-clip grid
     ap.add_argument("--seg", choices=["deeplab", "unet"], default="deeplab", help="masks for the ROI map")
+    ap.add_argument("--eval-seg", choices=["deeplab", "unet"], default="deeplab",
+                    help="masks that define people and background when scoring")
     ap.add_argument("--weights", type=Path, default=Path("data/weights/unet.pt"), help="U-Net weights")
     args = ap.parse_args()
 
     settings = list(itertools.product(args.d, args.dilation, args.on))  # every combination
-    # Load the models once for all clips.
-    deeplab = Segmenter("deeplab")
-    if args.seg == "unet":
-        roi_segmenter = Segmenter("unet", weights=args.weights)
-    else:
-        roi_segmenter = deeplab
+    # Load each model once for all clips, and only if it is used.
+    segmenters = {}
+    for name in {args.seg, args.eval_seg}:
+        if name == "unet":
+            segmenters[name] = Segmenter("unet", weights=args.weights)
+        else:
+            segmenters[name] = Segmenter("deeplab")
+    roi_segmenter = segmenters[args.seg]
+    eval_segmenter = segmenters[args.eval_seg]
 
     for clip in args.clips:
-        run_clip(clip, args.frames, settings, deeplab, roi_segmenter)
+        run_clip(clip, args.frames, settings, eval_segmenter, roi_segmenter)
 
 
 if __name__ == "__main__":
