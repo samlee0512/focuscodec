@@ -1,0 +1,9 @@
+clip,d,dilation,on,roi_ctus,bd_full,bd_roi,bd_bg,bd_vmaf
+KristenAndSara,2,0,0.1,0.5755,13.53,-2.7,35.12,9.31
+KristenAndSara,2,0,0.5,0.4634,17.9,0.86,40.5,14.72
+KristenAndSara,4,0,0.1,0.5755,39.44,-4.91,98.04,27.32
+KristenAndSara,4,0,0.5,0.4634,54.83,7.93,115.22,42.1
+KristenAndSara,6,0,0.1,0.5755,92.71,-5.38,223.22,61.45
+KristenAndSara,6,0,0.5,0.4634,128.68,26.31,257.82,99.18
+KristenAndSara,8,0,0.1,0.5755,195.61,-4.13,460.86,115.97
+KristenAndSara,8,0,0.5,0.4634,274.58,61.82,537.48,208.22
