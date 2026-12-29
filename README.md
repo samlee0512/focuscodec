@@ -39,6 +39,7 @@ BD-rate at d = 4, ROI on DeepLab masks, coverage ≥ 0.1, no dilation ([`results
 | mother | 79% | +0.9% | +67.0% | +12.5% | +10.8% |
 | akiyo | 47% | +1.2% | +88.0% | +18.2% | +22.0% |
 
+- **Caveat:** people and background are scored on DeepLab's masks, the same masks that drew the ROI, which favours it (see [result 4](#4-whose-masks-define-people-decides-the-people-score)). The full-frame and VMAF columns don't depend on masks.
 - **The gain depends on the background, not on the people.** A moving background (news) costs many bits, so lowering its quality frees bits for the people. A static background (akiyo, mother) is nearly free to encode, so there is nothing to take from it.
 - **Full-frame quality per bit gets worse almost everywhere.** ROI coding moves quality to the people; it does not make the whole frame cheaper. The one exception is news at d = 2: people −17.5%, full frame −3.1%, VMAF −2.9%.
 
